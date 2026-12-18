@@ -11,8 +11,26 @@ app.use(express.json({ limit: "2mb" }));
 
 const JWT_SECRET = process.env.JWT_SECRET || "troque-este-segredo-no-railway";
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || "";
-const APP_RETURN_URL = process.env.APP_RETURN_URL || "https://alexandremarciniak92-commits.github.io/A-oecalor/";
-const WEBHOOK_URL = process.env.MP_WEBHOOK_URL || "https://aco-carlor-api-production.up.railway.app/api/payments/mercadopago/webhook";
+
+function normalizeHttpsUrl(raw, fallback) {
+  const candidate = String(raw || "").trim().replace(/^["']|["']$/g, "");
+  try {
+    const parsed = new URL(candidate || fallback);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch (_) {}
+  return fallback;
+}
+
+const APP_RETURN_URL = normalizeHttpsUrl(
+  process.env.APP_RETURN_URL,
+  "https://alexandremarciniak92-commits.github.io/A-oecalor/"
+);
+const WEBHOOK_URL = normalizeHttpsUrl(
+  process.env.MP_WEBHOOK_URL,
+  "https://aco-carlor-api-production.up.railway.app/api/payments/mercadopago/webhook"
+);
 
 const CHEST_PRICE_MAP = {
   300: 9.9,
@@ -225,7 +243,7 @@ app.post("/api/payments/mercadopago/checkout", async (req, res) => {
           failure: APP_RETURN_URL,
           pending: APP_RETURN_URL
         },
-        auto_return: "approved",
+        ...(APP_RETURN_URL.startsWith("https://") ? { auto_return: "approved" } : {}),
         notification_url: WEBHOOK_URL
       })
     });
@@ -337,7 +355,276 @@ app.post("/api/payments/mercadopago/webhook", async (req, res) => {
   }
 });
 
+// =========================================================================
+// INICIALIZAÇÃO AUTOMÁTICA DAS TABELAS (LEDGER, MERCADO, CLÃS E GUERRAS)
+// =========================================================================
+async function ensureExtraTables() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS inventory_instances (
+        item_uid TEXT PRIMARY KEY,
+        owner_username VARCHAR(80) NOT NULL,
+        item_type VARCHAR(30) NOT NULL,
+        template_id VARCHAR(80) NOT NULL,
+        display_name VARCHAR(120) NOT NULL,
+        modifications_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        status VARCHAR(20) NOT NULL DEFAULT 'hangar',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS transaction_ledger (
+        id BIGSERIAL PRIMARY KEY,
+        tx_type VARCHAR(30) NOT NULL DEFAULT 'market_sale',
+        item_uid TEXT,
+        seller_username VARCHAR(80) NOT NULL,
+        buyer_username VARCHAR(80) NOT NULL,
+        currency VARCHAR(20) NOT NULL DEFAULT 'credits',
+        amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+        snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS market_listings (
+        id TEXT PRIMARY KEY,
+        item_uid TEXT,
+        seller_username VARCHAR(80) NOT NULL,
+        kind VARCHAR(20) NOT NULL,
+        template_id VARCHAR(80) NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        mods_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        listing_type VARCHAR(15) NOT NULL DEFAULT 'fixed',
+        price NUMERIC(18,2) NOT NULL,
+        highest_bid NUMERIC(18,2) NOT NULL DEFAULT 0,
+        highest_bidder VARCHAR(80),
+        status VARCHAR(20) NOT NULL DEFAULT 'active',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS clans (
+        id TEXT PRIMARY KEY,
+        name VARCHAR(100) UNIQUE NOT NULL,
+        faction VARCHAR(20) NOT NULL,
+        level INT NOT NULL DEFAULT 1,
+        vault_credits NUMERIC(18,2) NOT NULL DEFAULT 0,
+        vault_purple NUMERIC(18,2) NOT NULL DEFAULT 0,
+        vault_blue NUMERIC(18,2) NOT NULL DEFAULT 0,
+        join_fee NUMERIC(18,2) NOT NULL DEFAULT 0,
+        min_level INT NOT NULL DEFAULT 10,
+        min_power INT NOT NULL DEFAULT 0,
+        leader VARCHAR(80) NOT NULL,
+        members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        war_enabled_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        active_war_json JSONB,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    console.log("[DB] Tabelas extras verificadas/criadas com sucesso.");
+  } catch (err) {
+    console.error("[DB] Erro ao criar tabelas extras:", err.message);
+  }
+}
+
+// =========================================================================
+// LIVRO PÚBLICO DE TRANSAÇÕES (AUDITORIA)
+// =========================================================================
+app.get("/api/ledger", async (req, res) => {
+  try {
+    const r = await pool.query("SELECT * FROM transaction_ledger ORDER BY id DESC LIMIT 100");
+    res.json({ ok: true, ledger: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao consultar livro de transações." });
+  }
+});
+
+// =========================================================================
+// MERCADO MUNDIAL & LEILÃO
+// =========================================================================
+app.get("/api/market/listings", async (req, res) => {
+  try {
+    const r = await pool.query("SELECT * FROM market_listings WHERE status = 'active' ORDER BY created_at DESC LIMIT 200");
+    res.json({ ok: true, listings: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao listar anúncios." });
+  }
+});
+
+app.post("/api/market/listings", async (req, res) => {
+  const { id, itemUid, seller, kind, templateId, name, mods, listingType, price } = req.body || {};
+  if (!seller || !kind || !templateId || !name || !Number(price)) {
+    return res.status(400).json({ error: "Dados do anúncio incompletos." });
+  }
+  try {
+    const listingId = id || ("lst_" + Date.now());
+    await pool.query(
+      `INSERT INTO market_listings (id, item_uid, seller_username, kind, template_id, name, mods_json, listing_type, price, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 'active')`,
+      [listingId, itemUid || null, seller, kind, templateId, name, JSON.stringify(mods || {}), listingType || "fixed", Number(price)]
+    );
+    res.status(201).json({ ok: true, id: listingId });
+  } catch (err) {
+    console.error("[POST /api/market/listings] Erro:", err);
+    res.status(500).json({ error: "Erro ao criar anúncio." });
+  }
+});
+
+app.post("/api/market/listings/:id/bid", async (req, res) => {
+  const { bidder, amount } = req.body || {};
+  const bidVal = Number(amount);
+  if (!bidder || !bidVal) return res.status(400).json({ error: "Informe licitante e valor." });
+  try {
+    const r = await pool.query("SELECT * FROM market_listings WHERE id = $1 AND status = 'active'", [req.params.id]);
+    if (!r.rows.length) return res.status(404).json({ error: "Anúncio não encontrado." });
+    const lst = r.rows[0];
+    const minBid = Math.max(Number(lst.price), Number(lst.highest_bid || 0) + 1);
+    if (bidVal < minBid) return res.status(400).json({ error: `Lance mínimo: ${minBid}` });
+    await pool.query("UPDATE market_listings SET highest_bid = $1, highest_bidder = $2 WHERE id = $3", [bidVal, bidder, lst.id]);
+    res.json({ ok: true, highestBid: bidVal, highestBidder: bidder });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao registrar lance." });
+  }
+});
+
+app.post("/api/market/listings/:id/buy", async (req, res) => {
+  const { buyer } = req.body || {};
+  if (!buyer) return res.status(400).json({ error: "Informe o comprador." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r = await client.query("SELECT * FROM market_listings WHERE id = $1 FOR UPDATE", [req.params.id]);
+    if (!r.rows.length || r.rows[0].status !== "active") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Anúncio indisponível." });
+    }
+    const lst = r.rows[0];
+    await client.query("UPDATE market_listings SET status = 'sold' WHERE id = $1", [lst.id]);
+    await client.query(
+      `INSERT INTO transaction_ledger (tx_type, item_uid, seller_username, buyer_username, currency, amount, snapshot_json)
+       VALUES ('market_sale', $1, $2, $3, 'credits', $4, $5::jsonb)`,
+      [lst.item_uid || lst.template_id, lst.seller_username, buyer, Number(lst.price), JSON.stringify({ name: lst.name, kind: lst.kind, mods: lst.mods_json })]
+    );
+    await client.query("COMMIT");
+    res.json({ ok: true, listing: lst });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    res.status(500).json({ error: "Erro ao finalizar compra." });
+  } finally {
+    client.release();
+  }
+});
+
+// =========================================================================
+// CLÃS, COFRE, EVOLUÇÃO & GUERRA ENTRE FACÇÕES
+// =========================================================================
+app.get("/api/clans", async (req, res) => {
+  try {
+    const r = await pool.query("SELECT * FROM clans ORDER BY level DESC, name ASC");
+    res.json({ ok: true, clans: r.rows });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao listar clãs." });
+  }
+});
+
+app.post("/api/clans", async (req, res) => {
+  const { name, faction, leader, joinFee, minLevel, minPower } = req.body || {};
+  if (!name || !faction || !leader) return res.status(400).json({ error: "Informe name, faction e leader." });
+  try {
+    const id = "clan_" + Date.now();
+    await pool.query(
+      `INSERT INTO clans (id, name, faction, leader, join_fee, min_level, min_power, members_json, war_enabled_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $8::jsonb)`,
+      [id, name.trim(), faction, leader, Number(joinFee || 0), Number(minLevel || 10), Number(minPower || 0), JSON.stringify([leader])]
+    );
+    res.status(201).json({ ok: true, id, name: name.trim() });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao criar clã (nome pode já existir)." });
+  }
+});
+
+app.post("/api/clans/:id/donate", async (req, res) => {
+  const { currency, amount } = req.body || {};
+  const val = Math.max(0, Number(amount || 0));
+  if (!val) return res.status(400).json({ error: "Valor inválido." });
+  const col = currency === "purple" ? "vault_purple" : currency === "blue" ? "vault_blue" : "vault_credits";
+  try {
+    await pool.query(`UPDATE clans SET ${col} = ${col} + $1 WHERE id = $2`, [val, req.params.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao registrar doação." });
+  }
+});
+
+app.post("/api/clans/:id/evolve", async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r = await client.query("SELECT * FROM clans WHERE id = $1 FOR UPDATE", [req.params.id]);
+    if (!r.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Clã não encontrado." });
+    }
+    const clan = r.rows[0];
+    const cost = Number(clan.level) * 5000;
+    if (Number(clan.vault_credits) < cost) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: `Cofre precisa de ${cost} créditos.` });
+    }
+    const nextLvl = Number(clan.level) + 1;
+    await client.query("UPDATE clans SET level = $1, vault_credits = vault_credits - $2 WHERE id = $3", [nextLvl, cost, clan.id]);
+    await client.query("COMMIT");
+    res.json({ ok: true, level: nextLvl, maxMembers: 10 + (nextLvl - 1) * 5 });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    res.status(500).json({ error: "Erro ao evoluir clã." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/clans/:id/war/declare", async (req, res) => {
+  const { targetClanId, mode, limit, betCredits } = req.body || {};
+  const bet = Math.max(0, Number(betCredits || 0));
+  const safeLimit = mode === "days"
+    ? Math.max(2, Math.min(7, Number(limit || 2)))
+    : Math.max(100, Math.min(1000, Number(limit || 100)));
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const myRes = await client.query("SELECT * FROM clans WHERE id = $1 FOR UPDATE", [req.params.id]);
+    const tgRes = await client.query("SELECT * FROM clans WHERE id = $1 FOR UPDATE", [targetClanId]);
+    if (!myRes.rows.length || !tgRes.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Clã não encontrado." });
+    }
+    const myClan = myRes.rows[0];
+    const tgClan = tgRes.rows[0];
+    if (myClan.faction === tgClan.faction) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Só é possível declarar guerra contra facções contrárias." });
+    }
+    if (myClan.active_war_json || tgClan.active_war_json) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Um dos clãs já está em guerra." });
+    }
+    if (Number(myClan.vault_credits) < bet) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Créditos insuficientes no cofre do clã para o escrow." });
+    }
+    const warBase = { mode: mode || "days", limit: safeLimit, betCredits: bet, wins: 0, dmg: 0, opponentWins: 0, opponentDmg: 0, startedAt: Date.now() };
+    await client.query("UPDATE clans SET vault_credits = vault_credits - $1, active_war_json = $2::jsonb WHERE id = $3",
+      [bet, JSON.stringify({ ...warBase, opponent: tgClan.name }), myClan.id]);
+    await client.query("UPDATE clans SET active_war_json = $1::jsonb WHERE id = $2",
+      [JSON.stringify({ ...warBase, opponent: myClan.name }), tgClan.id]);
+    await client.query("COMMIT");
+    res.json({ ok: true, war: warBase });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    res.status(500).json({ error: "Erro ao declarar guerra." });
+  } finally {
+    client.release();
+  }
+});
+
 const port = process.env.PORT || 3001;
 app.listen(port, () => {
   console.log(`[Servidor Aço & Calor] Rodando na porta ${port}`);
+  ensureExtraTables();
 });
