@@ -464,6 +464,21 @@ async function ensureExtraTables() {
   } catch (err) {
     console.error("[DB] Erro ao criar tabelas extras:", err.message);
   }
+
+  // Separado do bloco acima: uma falha aqui não desfaz a criação das tabelas extras.
+  try {
+    await pool.query(`
+      ALTER TABLE pilot_accounts
+        ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active',
+        ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS ban_reversed BOOLEAN DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS last_reason TEXT,
+        ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;
+    `);
+    console.log("[DB] Colunas de pilot_accounts verificadas/criadas com sucesso.");
+  } catch (err) {
+    console.error("[DB] Erro ao alterar pilot_accounts:", err.message);
+  }
 }
 
 // =========================================================================
