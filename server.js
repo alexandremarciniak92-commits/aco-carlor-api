@@ -44,11 +44,26 @@ const CHEST_PRICE_MAP = {
   50000: 799.9
 };
 
+const RESERVED_COURT_NAMES = [
+  "leiloeiro-da-corte",
+  "leiloeirodacorte",
+  "leiloeiro_da_corte",
+  "corte-leiloeiro"
+];
+
+function isReservedOrSimilarCourtName(username) {
+  const norm = String(username || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return RESERVED_COURT_NAMES.some(
+    (r) => norm.includes(r.replace(/[^a-z0-9]/g, "")) || norm.startsWith("leiloeirodacorte")
+  );
+}
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes("localhost")
-    ? false
-    : { rejectUnauthorized: false }
+  ssl:
+    process.env.DATABASE_URL && process.env.DATABASE_URL.includes("localhost")
+      ? false
+      : { rejectUnauthorized: false }
 });
 
 function authMiddleware(req, res, next) {
@@ -61,6 +76,14 @@ function authMiddleware(req, res, next) {
   } catch (err) {
     return res.status(401).json({ error: "Token inválido ou expirado." });
   }
+}
+
+function requireAdmin(req, res, next) {
+  const suppliedKey = String(req.headers["x-admin-secret"] || req.query.secret || "").trim();
+  if (!suppliedKey || suppliedKey !== String(ADMIN_SECRET).trim()) {
+    return res.status(401).json({ error: "Acesso negado. Informe ADMIN_SECRET válido." });
+  }
+  next();
 }
 
 app.get("/api/health", async (req, res) => {
@@ -81,22 +104,48 @@ app.post("/api/auth/register", async (req, res) => {
   if (cleanUser.length < 3 || cleanPass.length < 4) {
     return res.status(400).json({ error: "Codinome (mín. 3) e senha (mín. 4) são obrigatórios." });
   }
+  if (isReservedOrSimilarCourtName(cleanUser)) {
+    return res.status(403).json({ error: "Codinome reservado à Corte." });
+  }
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const exists = await client.query("SELECT 1 FROM pilot_accounts WHERE LOWER(username) = LOWER($1)", [cleanUser]);
+    const exists = await client.query(
+      "SELECT 1 FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
+      [cleanUser]
+    );
     if (exists.rows.length) {
       await client.query("ROLLBACK");
       return res.status(409).json({ error: "Codinome já registrado." });
     }
+    const usedRes = await client.query(
+      "SELECT 1 FROM used_usernames WHERE username_norm = LOWER($1)",
+      [cleanUser]
+    );
+    if (usedRes.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Codinome já foi utilizado anteriormente e está bloqueado." });
+    }
+
     const passwordHash = await bcrypt.hash(cleanPass, 10);
     await client.query(
-      "INSERT INTO pilot_accounts (username, email, password_hash) VALUES ($1, $2, $3)",
+      "INSERT INTO pilot_accounts (username, email, password_hash, status, ban_reversed, email_verified) VALUES ($1, $2, $3, 'active', FALSE, FALSE)",
       [cleanUser, email || null, passwordHash]
     );
-    const baseState = initialState && typeof initialState === "object"
-      ? Object.assign({}, initialState, { username: cleanUser })
-      : { username: cleanUser, level: 1, xp: 0, credits: 1800, scrap: 450, pulsariumPurple: 120, pulsariumBlue: 0, pulsarium: 120 };
+    const baseState =
+      initialState && typeof initialState === "object"
+        ? Object.assign({}, initialState, { username: cleanUser })
+        : {
+            username: cleanUser,
+            level: 1,
+            xp: 0,
+            credits: 1800,
+            scrap: 450,
+            pulsariumPurple: 120,
+            pulsariumBlue: 0,
+            pulsarium: 120
+          };
     await client.query(
       `INSERT INTO pilots (username, state_json, updated_at)
        VALUES ($1, $2::jsonb, NOW())
@@ -106,9 +155,25 @@ app.post("/api/auth/register", async (req, res) => {
     await client.query("COMMIT");
 
     await logAuthEvent(cleanUser, "register", req);
-    await logAuditEvent({ username: cleanUser, actionType: "register", balanceAfter: { credits: baseState.credits, purple: baseState.pulsariumPurple, blue: baseState.pulsariumBlue, scrap: baseState.scrap }, req });
+    await logAuditEvent({
+      username: cleanUser,
+      actionType: "register",
+      balanceAfter: {
+        credits: baseState.credits,
+        purple: baseState.pulsariumPurple,
+        blue: baseState.pulsariumBlue,
+        scrap: baseState.scrap
+      },
+      req
+    });
     const token = jwt.sign({ username: cleanUser }, JWT_SECRET, { expiresIn: "30d" });
-    res.status(201).json({ ok: true, token, username: cleanUser, state: baseState, updatedAt: new Date().toISOString() });
+    res.status(201).json({
+      ok: true,
+      token,
+      username: cleanUser,
+      state: baseState,
+      updatedAt: new Date().toISOString()
+    });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     console.error("[POST /api/auth/register] Erro:", err);
@@ -128,7 +193,7 @@ app.post("/api/auth/login", async (req, res) => {
   }
   try {
     const accRes = await pool.query(
-      "SELECT username, password_hash FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
+      "SELECT username, password_hash, status, suspended_until, last_reason FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
       [cleanUser]
     );
     if (!accRes.rows.length) {
@@ -140,7 +205,27 @@ app.post("/api/auth/login", async (req, res) => {
       await logAuthEvent(account.username, "login_fail", req);
       return res.status(401).json({ error: "Senha incorreta." });
     }
-    const pilotRes = await pool.query("SELECT state_json, updated_at FROM pilots WHERE username = $1", [account.username]);
+    if (account.status === "banned") {
+      await logAuthEvent(account.username, "login_blocked_ban", req);
+      return res.status(403).json({
+        error: `Conta banida. Motivo: ${account.last_reason || "Infração disciplinar."}`
+      });
+    }
+    if (
+      account.status === "suspended" &&
+      account.suspended_until &&
+      new Date(account.suspended_until) > new Date()
+    ) {
+      await logAuthEvent(account.username, "login_blocked_susp", req);
+      return res.status(403).json({
+        error: `Conta suspensa até ${new Date(account.suspended_until).toLocaleString("pt-BR")}. Motivo: ${account.last_reason || "Em análise."}`
+      });
+    }
+
+    const pilotRes = await pool.query(
+      "SELECT state_json, updated_at FROM pilots WHERE username = $1",
+      [account.username]
+    );
     await logAuthEvent(account.username, "login_ok", req);
     const token = jwt.sign({ username: account.username }, JWT_SECRET, { expiresIn: "30d" });
     res.json({
@@ -173,7 +258,7 @@ app.get("/api/pilot/:username", async (req, res) => {
   }
 });
 
-// Sincronização do estado do piloto (exige JWT quando conta existe; aceita fallback se username bater)
+// Sincronização do estado do piloto
 app.post("/api/pilot/sync", async (req, res) => {
   const { username, state } = req.body || {};
   const cleanUser = String(username || "").trim();
@@ -201,6 +286,24 @@ app.post("/api/pilot/sync", async (req, res) => {
       );
       if (accCheck.rows.length) {
         return res.status(401).json({ error: "Autenticação JWT obrigatória para sincronizar esta conta." });
+      }
+    }
+
+    const modCheck = await pool.query(
+      "SELECT status, suspended_until, last_reason FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
+      [canonicalUser]
+    );
+    if (modCheck.rows.length) {
+      const acc = modCheck.rows[0];
+      if (acc.status === "banned") {
+        return res.status(403).json({ error: "Conta banida. Sincronização bloqueada." });
+      }
+      if (
+        acc.status === "suspended" &&
+        acc.suspended_until &&
+        new Date(acc.suspended_until) > new Date()
+      ) {
+        return res.status(403).json({ error: "Conta suspensa. Sincronização bloqueada." });
       }
     }
 
@@ -241,7 +344,12 @@ app.post("/api/payments/mercadopago/checkout", async (req, res) => {
       `INSERT INTO payment_orders (username, chest_name, amount_blue, price_brl, status)
        VALUES ($1, $2, $3, $4, 'pending')
        RETURNING id`,
-      [username, chestName || "Baú Pulsarium Blue", numericAmount, priceBrl || `R$ ${unitPrice.toFixed(2).replace(".", ",")}`]
+      [
+        username,
+        chestName || "Baú Pulsarium Blue",
+        numericAmount,
+        priceBrl || `R$ ${unitPrice.toFixed(2).replace(".", ",")}`
+      ]
     );
     const orderId = order.rows[0].id;
 
@@ -249,15 +357,17 @@ app.post("/api/payments/mercadopago/checkout", async (req, res) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${MP_ACCESS_TOKEN}`
+        Authorization: `Bearer ${MP_ACCESS_TOKEN}`
       },
       body: JSON.stringify({
-        items: [{
-          title: `${chestName || "Baú Pulsarium Blue"} (+${numericAmount} Blue)`,
-          quantity: 1,
-          currency_id: "BRL",
-          unit_price: unitPrice
-        }],
+        items: [
+          {
+            title: `${chestName || "Baú Pulsarium Blue"} (+${numericAmount} Blue)`,
+            quantity: 1,
+            currency_id: "BRL",
+            unit_price: unitPrice
+          }
+        ],
         external_reference: `order_${orderId}`,
         metadata: { username, amount_blue: numericAmount, order_id: orderId },
         back_urls: {
@@ -276,12 +386,17 @@ app.post("/api/payments/mercadopago/checkout", async (req, res) => {
       return res.status(502).json({ error: "Falha ao criar preferência no Mercado Pago.", details: mpData });
     }
 
-    await pool.query(
-      "UPDATE payment_orders SET mp_preference_id = $1 WHERE id = $2",
-      [mpData.id || null, orderId]
-    );
+    await pool.query("UPDATE payment_orders SET mp_preference_id = $1 WHERE id = $2", [
+      mpData.id || null,
+      orderId
+    ]);
 
-    res.json({ ok: true, orderId, init_point: mpData.init_point, sandbox_init_point: mpData.sandbox_init_point });
+    res.json({
+      ok: true,
+      orderId,
+      init_point: mpData.init_point,
+      sandbox_init_point: mpData.sandbox_init_point
+    });
   } catch (err) {
     console.error("[POST /api/payments/mercadopago/checkout] Erro:", err);
     res.status(500).json({ error: "Erro ao criar checkout." });
@@ -294,7 +409,9 @@ app.post("/api/payments/mercadopago/webhook", async (req, res) => {
     const queryPaymentId = req.query && (req.query["data.id"] || req.query.id);
     const bodyDataId = req.body && req.body.data && req.body.data.id;
     const paymentId = String(queryPaymentId || bodyDataId || "").trim();
-    const topic = String((req.query && (req.query.type || req.query.topic)) || (req.body && req.body.type) || "");
+    const topic = String(
+      (req.query && (req.query.type || req.query.topic)) || (req.body && req.body.type) || ""
+    );
 
     if (!paymentId || (topic && topic !== "payment")) {
       return res.status(200).json({ received: true, ignored: true });
@@ -303,9 +420,12 @@ app.post("/api/payments/mercadopago/webhook", async (req, res) => {
       return res.status(503).json({ error: "MP_ACCESS_TOKEN ausente." });
     }
 
-    const mpResp = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, {
-      headers: { "Authorization": `Bearer ${MP_ACCESS_TOKEN}` }
-    });
+    const mpResp = await fetch(
+      `https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`,
+      {
+        headers: { Authorization: `Bearer ${MP_ACCESS_TOKEN}` }
+      }
+    );
     if (!mpResp.ok) {
       return res.status(502).json({ error: "Falha ao consultar pagamento no Mercado Pago." });
     }
@@ -378,11 +498,42 @@ app.post("/api/payments/mercadopago/webhook", async (req, res) => {
 });
 
 // =========================================================================
-// INICIALIZAÇÃO AUTOMÁTICA DAS TABELAS (LEDGER, MERCADO, CLÃS E GUERRAS)
+// INICIALIZAÇÃO AUTOMÁTICA DAS TABELAS
 // =========================================================================
 async function ensureExtraTables() {
   try {
     await pool.query(`
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS ban_reversed BOOLEAN DEFAULT FALSE;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS last_reason TEXT;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;
+
+      CREATE TABLE IF NOT EXISTS used_usernames (
+        username_norm TEXT PRIMARY KEY,
+        released_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS player_moderation_logs (
+        id SERIAL PRIMARY KEY,
+        username TEXT,
+        action TEXT,
+        reason TEXT,
+        suspended_until TIMESTAMPTZ,
+        actor TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS court_custody_lots (
+        id SERIAL PRIMARY KEY,
+        owner_account TEXT DEFAULT 'Leiloeiro-da-corte',
+        seized_from TEXT,
+        kind TEXT,
+        item_name TEXT,
+        payload_json JSONB,
+        reason TEXT,
+        auction_only BOOLEAN DEFAULT TRUE,
+        status TEXT DEFAULT 'custodia',
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS inventory_instances (
         item_uid TEXT PRIMARY KEY,
         owner_username VARCHAR(80) NOT NULL,
@@ -460,57 +611,9 @@ async function ensureExtraTables() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
-    console.log("[DB] Tabelas extras verificadas/criadas com sucesso.");
+    console.log("[DB] Tabelas e colunas do Mech-god verificadas/criadas com sucesso.");
   } catch (err) {
     console.error("[DB] Erro ao criar tabelas extras:", err.message);
-  }
-
-  // Separado do bloco acima: uma falha aqui não desfaz a criação das tabelas extras.
-  try {
-    await pool.query(`
-      ALTER TABLE pilot_accounts
-        ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active',
-        ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ,
-        ADD COLUMN IF NOT EXISTS ban_reversed BOOLEAN DEFAULT FALSE,
-        ADD COLUMN IF NOT EXISTS last_reason TEXT,
-        ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;
-    `);
-    console.log("[DB] Colunas de pilot_accounts verificadas/criadas com sucesso.");
-  } catch (err) {
-    console.error("[DB] Erro ao alterar pilot_accounts:", err.message);
-  }
-
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS used_usernames (
-        username_norm TEXT PRIMARY KEY,
-        released_at TIMESTAMPTZ DEFAULT NOW()
-      );
-      CREATE TABLE IF NOT EXISTS player_moderation_logs (
-        id SERIAL PRIMARY KEY,
-        username TEXT,
-        action TEXT,
-        reason TEXT,
-        suspended_until TIMESTAMPTZ,
-        actor TEXT,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-      CREATE TABLE IF NOT EXISTS court_custody_lots (
-        id SERIAL PRIMARY KEY,
-        owner_account TEXT DEFAULT 'Leiloeiro-da-corte',
-        seized_from TEXT,
-        kind TEXT,
-        item_name TEXT,
-        payload_json JSONB,
-        reason TEXT,
-        auction_only BOOLEAN DEFAULT TRUE,
-        status TEXT DEFAULT 'custodia',
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-    `);
-    console.log("[DB] Tabelas de moderação e custódia verificadas/criadas com sucesso.");
-  } catch (err) {
-    console.error("[DB] Erro ao criar tabelas de moderação e custódia:", err.message);
   }
 }
 
@@ -531,7 +634,9 @@ app.get("/api/ledger", async (req, res) => {
 // =========================================================================
 app.get("/api/market/listings", async (req, res) => {
   try {
-    const r = await pool.query("SELECT * FROM market_listings WHERE status = 'active' ORDER BY created_at DESC LIMIT 200");
+    const r = await pool.query(
+      "SELECT * FROM market_listings WHERE status = 'active' ORDER BY created_at DESC LIMIT 200"
+    );
     res.json({ ok: true, listings: r.rows });
   } catch (err) {
     res.status(500).json({ error: "Erro ao listar anúncios." });
@@ -543,12 +648,16 @@ app.post("/api/market/listings", async (req, res) => {
   if (!seller || !kind || !templateId || !name || !Number(price)) {
     return res.status(400).json({ error: "Dados do anúncio incompletos." });
   }
+  const safeType = listingType || "fixed";
+  if (isReservedOrSimilarCourtName(seller) && safeType !== "auction") {
+    return res.status(400).json({ error: "Lotes da Corte (Leiloeiro-da-corte) só podem ser anunciados em leilão." });
+  }
   try {
-    const listingId = id || ("lst_" + Date.now());
+    const listingId = id || "lst_" + Date.now();
     await pool.query(
       `INSERT INTO market_listings (id, item_uid, seller_username, kind, template_id, name, mods_json, listing_type, price, status)
        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 'active')`,
-      [listingId, itemUid || null, seller, kind, templateId, name, JSON.stringify(mods || {}), listingType || "fixed", Number(price)]
+      [listingId, itemUid || null, seller, kind, templateId, name, JSON.stringify(mods || {}), safeType, Number(price)]
     );
     res.status(201).json({ ok: true, id: listingId });
   } catch (err) {
@@ -562,12 +671,18 @@ app.post("/api/market/listings/:id/bid", async (req, res) => {
   const bidVal = Number(amount);
   if (!bidder || !bidVal) return res.status(400).json({ error: "Informe licitante e valor." });
   try {
-    const r = await pool.query("SELECT * FROM market_listings WHERE id = $1 AND status = 'active'", [req.params.id]);
+    const r = await pool.query(
+      "SELECT * FROM market_listings WHERE id = $1 AND status = 'active'",
+      [req.params.id]
+    );
     if (!r.rows.length) return res.status(404).json({ error: "Anúncio não encontrado." });
     const lst = r.rows[0];
     const minBid = Math.max(Number(lst.price), Number(lst.highest_bid || 0) + 1);
     if (bidVal < minBid) return res.status(400).json({ error: `Lance mínimo: ${minBid}` });
-    await pool.query("UPDATE market_listings SET highest_bid = $1, highest_bidder = $2 WHERE id = $3", [bidVal, bidder, lst.id]);
+    await pool.query(
+      "UPDATE market_listings SET highest_bid = $1, highest_bidder = $2 WHERE id = $3",
+      [bidVal, bidder, lst.id]
+    );
     res.json({ ok: true, highestBid: bidVal, highestBidder: bidder });
   } catch (err) {
     res.status(500).json({ error: "Erro ao registrar lance." });
@@ -590,7 +705,13 @@ app.post("/api/market/listings/:id/buy", async (req, res) => {
     await client.query(
       `INSERT INTO transaction_ledger (tx_type, item_uid, seller_username, buyer_username, currency, amount, snapshot_json)
        VALUES ('market_sale', $1, $2, $3, 'credits', $4, $5::jsonb)`,
-      [lst.item_uid || lst.template_id, lst.seller_username, buyer, Number(lst.price), JSON.stringify({ name: lst.name, kind: lst.kind, mods: lst.mods_json })]
+      [
+        lst.item_uid || lst.template_id,
+        lst.seller_username,
+        buyer,
+        Number(lst.price),
+        JSON.stringify({ name: lst.name, kind: lst.kind, mods: lst.mods_json })
+      ]
     );
     await client.query("COMMIT");
     res.json({ ok: true, listing: lst });
@@ -659,7 +780,10 @@ app.post("/api/clans/:id/evolve", async (req, res) => {
       return res.status(400).json({ error: `Cofre precisa de ${cost} créditos.` });
     }
     const nextLvl = Number(clan.level) + 1;
-    await client.query("UPDATE clans SET level = $1, vault_credits = vault_credits - $2 WHERE id = $3", [nextLvl, cost, clan.id]);
+    await client.query(
+      "UPDATE clans SET level = $1, vault_credits = vault_credits - $2 WHERE id = $3",
+      [nextLvl, cost, clan.id]
+    );
     await client.query("COMMIT");
     res.json({ ok: true, level: nextLvl, maxMembers: 10 + (nextLvl - 1) * 5 });
   } catch (err) {
@@ -673,9 +797,10 @@ app.post("/api/clans/:id/evolve", async (req, res) => {
 app.post("/api/clans/:id/war/declare", async (req, res) => {
   const { targetClanId, mode, limit, betCredits } = req.body || {};
   const bet = Math.max(0, Number(betCredits || 0));
-  const safeLimit = mode === "days"
-    ? Math.max(2, Math.min(7, Number(limit || 2)))
-    : Math.max(100, Math.min(1000, Number(limit || 100)));
+  const safeLimit =
+    mode === "days"
+      ? Math.max(2, Math.min(7, Number(limit || 2)))
+      : Math.max(100, Math.min(1000, Number(limit || 100)));
 
   const client = await pool.connect();
   try {
@@ -700,11 +825,24 @@ app.post("/api/clans/:id/war/declare", async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(400).json({ error: "Créditos insuficientes no cofre do clã para o escrow." });
     }
-    const warBase = { mode: mode || "days", limit: safeLimit, betCredits: bet, wins: 0, dmg: 0, opponentWins: 0, opponentDmg: 0, startedAt: Date.now() };
-    await client.query("UPDATE clans SET vault_credits = vault_credits - $1, active_war_json = $2::jsonb WHERE id = $3",
-      [bet, JSON.stringify({ ...warBase, opponent: tgClan.name }), myClan.id]);
-    await client.query("UPDATE clans SET active_war_json = $1::jsonb WHERE id = $2",
-      [JSON.stringify({ ...warBase, opponent: myClan.name }), tgClan.id]);
+    const warBase = {
+      mode: mode || "days",
+      limit: safeLimit,
+      betCredits: bet,
+      wins: 0,
+      dmg: 0,
+      opponentWins: 0,
+      opponentDmg: 0,
+      startedAt: Date.now()
+    };
+    await client.query(
+      "UPDATE clans SET vault_credits = vault_credits - $1, active_war_json = $2::jsonb WHERE id = $3",
+      [bet, JSON.stringify({ ...warBase, opponent: tgClan.name }), myClan.id]
+    );
+    await client.query(
+      "UPDATE clans SET active_war_json = $1::jsonb WHERE id = $2",
+      [JSON.stringify({ ...warBase, opponent: myClan.name }), tgClan.id]
+    );
     await client.query("COMMIT");
     res.json({ ok: true, war: warBase });
   } catch (err) {
@@ -714,7 +852,6 @@ app.post("/api/clans/:id/war/declare", async (req, res) => {
     client.release();
   }
 });
-
 
 // =========================================================================
 // AUDITORIA, SESSÕES DE LOGIN E ANTI-ABUSO
@@ -730,14 +867,29 @@ async function logAuthEvent(username, eventType, req) {
     await pool.query(
       `INSERT INTO auth_sessions (username, event_type, ip_address, user_agent)
        VALUES ($1, $2, $3, $4)`,
-      [String(username || "unknown").slice(0, 80), String(eventType || "unknown").slice(0, 20), getClientIp(req), String(req.headers["user-agent"] || "").slice(0, 500)]
+      [
+        String(username || "unknown").slice(0, 80),
+        String(eventType || "unknown").slice(0, 20),
+        getClientIp(req),
+        String(req.headers["user-agent"] || "").slice(0, 500)
+      ]
     );
   } catch (err) {
     console.error("[Audit] Erro em logAuthEvent:", err.message);
   }
 }
 
-async function logAuditEvent({ username, actionType, deltaCredits = 0, deltaPurple = 0, deltaBlue = 0, deltaScrap = 0, balanceAfter = {}, details = {}, req }) {
+async function logAuditEvent({
+  username,
+  actionType,
+  deltaCredits = 0,
+  deltaPurple = 0,
+  deltaBlue = 0,
+  deltaScrap = 0,
+  balanceAfter = {},
+  details = {},
+  req
+}) {
   try {
     await pool.query(
       `INSERT INTO player_audit_logs
@@ -779,15 +931,21 @@ app.post("/api/audit/log", async (req, res) => {
       return res.status(401).json({ error: "Token inválido." });
     }
   }
-  await logAuditEvent({ username: cleanUser, actionType, deltaCredits, deltaPurple, deltaBlue, deltaScrap, balanceAfter, details, req });
+  await logAuditEvent({
+    username: cleanUser,
+    actionType,
+    deltaCredits,
+    deltaPurple,
+    deltaBlue,
+    deltaScrap,
+    balanceAfter,
+    details,
+    req
+  });
   res.json({ ok: true });
 });
 
-app.get("/api/admin/audit", async (req, res) => {
-  const suppliedKey = String(req.headers["x-admin-secret"] || req.query.secret || "").trim();
-  if (!suppliedKey || suppliedKey !== ADMIN_SECRET) {
-    return res.status(401).json({ error: "Acesso negado. Informe ADMIN_SECRET válido." });
-  }
+app.get("/api/admin/audit", requireAdmin, async (req, res) => {
   const { username, action, limit } = req.query || {};
   const maxRows = Math.max(1, Math.min(500, Number(limit || 100)));
   try {
@@ -815,6 +973,120 @@ app.get("/api/admin/audit", async (req, res) => {
   } catch (err) {
     console.error("[GET /api/admin/audit] Erro:", err);
     res.status(500).json({ error: "Erro ao consultar auditoria." });
+  }
+});
+
+// =========================================================================
+// MECH-GOD (RH, MODERAÇÃO, EXCLUSÃO DEFINITIVA E CUSTÓDIA DA CORTE)
+// =========================================================================
+app.get("/api/admin/players", requireAdmin, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT username, email, created_at, status, suspended_until, ban_reversed, last_reason
+       FROM pilot_accounts
+       ORDER BY created_at DESC
+       LIMIT 300`
+    );
+    const custodyRes = await pool.query(
+      `SELECT id, owner_account, seized_from, kind, item_name AS name, reason, auction_only, status, created_at
+       FROM court_custody_lots
+       ORDER BY created_at DESC
+       LIMIT 200`
+    );
+    res.json({ ok: true, players: rows, custodyLots: custodyRes.rows });
+  } catch (err) {
+    console.error("[GET /api/admin/players] Erro:", err);
+    res.status(500).json({ error: "Erro ao listar pilotos." });
+  }
+});
+
+app.post("/api/admin/players/:username/moderate", requireAdmin, async (req, res) => {
+  const username = String(req.params.username || "").trim();
+  const { action, reason, suspendHours } = req.body || {};
+  if (!["active", "suspended", "banned"].includes(action)) {
+    return res.status(400).json({ error: "Ação inválida." });
+  }
+  if (action !== "active" && !String(reason || "").trim()) {
+    return res.status(400).json({ error: "Motivo obrigatório." });
+  }
+  const suspendedUntil =
+    action === "suspended" && Number(suspendHours) > 0
+      ? new Date(Date.now() + Number(suspendHours) * 3600000).toISOString()
+      : null;
+  const banReversed = action === "active";
+  try {
+    await pool.query(
+      `UPDATE pilot_accounts
+       SET status = $2, suspended_until = $3, ban_reversed = $4, last_reason = $5
+       WHERE LOWER(username) = LOWER($1)`,
+      [username, action, suspendedUntil, banReversed, String(reason || "").trim()]
+    );
+    await pool.query(
+      `INSERT INTO player_moderation_logs (username, action, reason, suspended_until, actor)
+       VALUES ($1, $2, $3, $4, 'Mech-god')`,
+      [username, action, String(reason || "").trim(), suspendedUntil]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[POST /api/admin/players/:username/moderate] Erro:", err);
+    res.status(500).json({ error: "Erro ao aplicar moderação." });
+  }
+});
+
+app.delete("/api/admin/players/:username", requireAdmin, async (req, res) => {
+  const username = String(req.params.username || "").trim();
+  const { seizureType, reason, confirmUsername } = req.body || {};
+  if (confirmUsername !== username) {
+    return res.status(400).json({ error: "Confirmação de nome inválida." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const acc = await client.query(
+      `SELECT username, status, ban_reversed FROM pilot_accounts WHERE LOWER(username) = LOWER($1)`,
+      [username]
+    );
+    if (!acc.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Conta não encontrada." });
+    }
+    const row = acc.rows[0];
+    if (row.status !== "banned" || row.ban_reversed) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Exclusão definitiva exige banimento ativo sem reversão." });
+    }
+    if (seizureType === "cheat_or_bug") {
+      await client.query(
+        `INSERT INTO court_custody_lots (owner_account, seized_from, kind, item_name, reason, auction_only, status)
+         SELECT 'Leiloeiro-da-corte', $1, 'pilot_state', 'Espólio Confiscado', $2, TRUE, 'custodia'`,
+        [username, String(reason || "Infração disciplinar")]
+      );
+    }
+    await client.query(
+      `UPDATE transaction_ledger SET seller_username = '[conta_removida]' WHERE LOWER(seller_username) = LOWER($1)`,
+      [username]
+    );
+    await client.query(
+      `UPDATE transaction_ledger SET buyer_username = '[conta_removida]' WHERE LOWER(buyer_username) = LOWER($1)`,
+      [username]
+    );
+    await client.query(
+      `INSERT INTO used_usernames (username_norm) VALUES (LOWER($1)) ON CONFLICT DO NOTHING`,
+      [username]
+    );
+    await client.query(`DELETE FROM player_audit_logs WHERE LOWER(username) = LOWER($1)`, [username]);
+    await client.query(`DELETE FROM auth_sessions WHERE LOWER(username) = LOWER($1)`, [username]);
+    await client.query(`DELETE FROM pilots WHERE LOWER(username) = LOWER($1)`, [username]);
+    await client.query(`DELETE FROM pilot_accounts WHERE LOWER(username) = LOWER($1)`, [username]);
+    await client.query("COMMIT");
+    res.json({ ok: true, seized: seizureType === "cheat_or_bug" });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("[DELETE /api/admin/players/:username] Erro:", err);
+    res.status(500).json({ error: "Erro na exclusão definitiva." });
+  } finally {
+    client.release();
   }
 });
 
