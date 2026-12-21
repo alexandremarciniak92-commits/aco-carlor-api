@@ -10,6 +10,7 @@ app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
 const JWT_SECRET = process.env.JWT_SECRET || "troque-este-segredo-no-railway";
+const ADMIN_SECRET = process.env.ADMIN_SECRET || "troque-este-admin-secret-no-railway";
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || "";
 
 function normalizeHttpsUrl(raw, fallback) {
@@ -104,8 +105,10 @@ app.post("/api/auth/register", async (req, res) => {
     );
     await client.query("COMMIT");
 
+    await logAuthEvent(cleanUser, "register", req);
+    await logAuditEvent({ username: cleanUser, actionType: "register", balanceAfter: { credits: baseState.credits, purple: baseState.pulsariumPurple, blue: baseState.pulsariumBlue, scrap: baseState.scrap }, req });
     const token = jwt.sign({ username: cleanUser }, JWT_SECRET, { expiresIn: "30d" });
-    res.status(201).json({ ok: true, token, username: cleanUser, state: baseState });
+    res.status(201).json({ ok: true, token, username: cleanUser, state: baseState, updatedAt: new Date().toISOString() });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     console.error("[POST /api/auth/register] Erro:", err);
@@ -134,9 +137,11 @@ app.post("/api/auth/login", async (req, res) => {
     const account = accRes.rows[0];
     const valid = await bcrypt.compare(cleanPass, account.password_hash);
     if (!valid) {
+      await logAuthEvent(account.username, "login_fail", req);
       return res.status(401).json({ error: "Senha incorreta." });
     }
     const pilotRes = await pool.query("SELECT state_json, updated_at FROM pilots WHERE username = $1", [account.username]);
+    await logAuthEvent(account.username, "login_ok", req);
     const token = jwt.sign({ username: account.username }, JWT_SECRET, { expiresIn: "30d" });
     res.json({
       ok: true,
@@ -171,31 +176,48 @@ app.get("/api/pilot/:username", async (req, res) => {
 // Sincronização do estado do piloto (exige JWT quando conta existe; aceita fallback se username bater)
 app.post("/api/pilot/sync", async (req, res) => {
   const { username, state } = req.body || {};
-  if (!username || !state || typeof state !== "object") {
+  const cleanUser = String(username || "").trim();
+  if (!cleanUser || !state || typeof state !== "object") {
     return res.status(400).json({ error: "Informe username e state." });
   }
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded.username && decoded.username.toLowerCase() !== String(username).toLowerCase()) {
-        return res.status(403).json({ error: "Token não pertence a este piloto." });
-      }
-    } catch (_) {
-      return res.status(401).json({ error: "Token inválido." });
-    }
-  }
   try {
-    const safeState = Object.assign({}, state, { username });
-    await pool.query(
+    let canonicalUser = cleanUser;
+    if (token) {
+      try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.username && decoded.username.toLowerCase() !== cleanUser.toLowerCase()) {
+          return res.status(403).json({ error: "Token não pertence a este piloto." });
+        }
+        if (decoded.username) canonicalUser = decoded.username;
+      } catch (_) {
+        return res.status(401).json({ error: "Token inválido ou expirado." });
+      }
+    } else {
+      const accCheck = await pool.query(
+        "SELECT username FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
+        [cleanUser]
+      );
+      if (accCheck.rows.length) {
+        return res.status(401).json({ error: "Autenticação JWT obrigatória para sincronizar esta conta." });
+      }
+    }
+
+    const safeState = Object.assign({}, state, { username: canonicalUser });
+    const syncRes = await pool.query(
       `INSERT INTO pilots (username, state_json, updated_at)
        VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (username)
-       DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = NOW()`,
-      [username, JSON.stringify(safeState)]
+       DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = NOW()
+       RETURNING updated_at`,
+      [canonicalUser, JSON.stringify(safeState)]
     );
-    res.json({ ok: true, username });
+    res.json({
+      ok: true,
+      username: canonicalUser,
+      updatedAt: syncRes.rows.length ? syncRes.rows[0].updated_at : new Date().toISOString()
+    });
   } catch (err) {
     console.error("[POST /api/pilot/sync] Erro:", err);
     res.status(500).json({ error: "Erro ao salvar estado do piloto." });
@@ -396,6 +418,28 @@ async function ensureExtraTables() {
         highest_bid NUMERIC(18,2) NOT NULL DEFAULT 0,
         highest_bidder VARCHAR(80),
         status VARCHAR(20) NOT NULL DEFAULT 'active',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        id BIGSERIAL PRIMARY KEY,
+        username VARCHAR(80) NOT NULL,
+        event_type VARCHAR(20) NOT NULL,
+        ip_address VARCHAR(64),
+        user_agent TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS player_audit_logs (
+        id BIGSERIAL PRIMARY KEY,
+        username VARCHAR(80) NOT NULL,
+        action_type VARCHAR(40) NOT NULL,
+        delta_credits NUMERIC(18,2) NOT NULL DEFAULT 0,
+        delta_purple NUMERIC(18,2) NOT NULL DEFAULT 0,
+        delta_blue NUMERIC(18,2) NOT NULL DEFAULT 0,
+        delta_scrap NUMERIC(18,2) NOT NULL DEFAULT 0,
+        balance_after_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ip_address VARCHAR(64),
+        user_agent TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE TABLE IF NOT EXISTS clans (
@@ -620,6 +664,109 @@ app.post("/api/clans/:id/war/declare", async (req, res) => {
     res.status(500).json({ error: "Erro ao declarar guerra." });
   } finally {
     client.release();
+  }
+});
+
+
+// =========================================================================
+// AUDITORIA, SESSÕES DE LOGIN E ANTI-ABUSO
+// =========================================================================
+function getClientIp(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
+  return (req.socket && req.socket.remoteAddress) || "unknown";
+}
+
+async function logAuthEvent(username, eventType, req) {
+  try {
+    await pool.query(
+      `INSERT INTO auth_sessions (username, event_type, ip_address, user_agent)
+       VALUES ($1, $2, $3, $4)`,
+      [String(username || "unknown").slice(0, 80), String(eventType || "unknown").slice(0, 20), getClientIp(req), String(req.headers["user-agent"] || "").slice(0, 500)]
+    );
+  } catch (err) {
+    console.error("[Audit] Erro em logAuthEvent:", err.message);
+  }
+}
+
+async function logAuditEvent({ username, actionType, deltaCredits = 0, deltaPurple = 0, deltaBlue = 0, deltaScrap = 0, balanceAfter = {}, details = {}, req }) {
+  try {
+    await pool.query(
+      `INSERT INTO player_audit_logs
+         (username, action_type, delta_credits, delta_purple, delta_blue, delta_scrap, balance_after_json, details_json, ip_address, user_agent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)`,
+      [
+        String(username || "unknown").slice(0, 80),
+        String(actionType || "unknown").slice(0, 40),
+        Number(deltaCredits || 0),
+        Number(deltaPurple || 0),
+        Number(deltaBlue || 0),
+        Number(deltaScrap || 0),
+        JSON.stringify(balanceAfter || {}),
+        JSON.stringify(details || {}),
+        req ? getClientIp(req) : "system",
+        req ? String(req.headers["user-agent"] || "").slice(0, 500) : "system"
+      ]
+    );
+  } catch (err) {
+    console.error("[Audit] Erro em logAuditEvent:", err.message);
+  }
+}
+
+app.post("/api/audit/log", async (req, res) => {
+  const { username, actionType, deltaCredits, deltaPurple, deltaBlue, deltaScrap, balanceAfter, details } = req.body || {};
+  const cleanUser = String(username || "").trim();
+  if (!cleanUser || !actionType) {
+    return res.status(400).json({ error: "Informe username e actionType." });
+  }
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      if (decoded.username && decoded.username.toLowerCase() !== cleanUser.toLowerCase()) {
+        return res.status(403).json({ error: "Token não pertence a este piloto." });
+      }
+    } catch (_) {
+      return res.status(401).json({ error: "Token inválido." });
+    }
+  }
+  await logAuditEvent({ username: cleanUser, actionType, deltaCredits, deltaPurple, deltaBlue, deltaScrap, balanceAfter, details, req });
+  res.json({ ok: true });
+});
+
+app.get("/api/admin/audit", async (req, res) => {
+  const suppliedKey = String(req.headers["x-admin-secret"] || req.query.secret || "").trim();
+  if (!suppliedKey || suppliedKey !== ADMIN_SECRET) {
+    return res.status(401).json({ error: "Acesso negado. Informe ADMIN_SECRET válido." });
+  }
+  const { username, action, limit } = req.query || {};
+  const maxRows = Math.max(1, Math.min(500, Number(limit || 100)));
+  try {
+    const conds = [];
+    const params = [];
+    if (username) {
+      params.push(String(username).trim());
+      conds.push(`LOWER(username) = LOWER($${params.length})`);
+    }
+    if (action) {
+      params.push(String(action).trim());
+      conds.push(`action_type = $${params.length}`);
+    }
+    const whereClause = conds.length ? "WHERE " + conds.join(" AND ") : "";
+    params.push(maxRows);
+    const logsRes = await pool.query(
+      `SELECT * FROM player_audit_logs ${whereClause} ORDER BY id DESC LIMIT $${params.length}`,
+      params
+    );
+    const sessionsRes = await pool.query(
+      `SELECT * FROM auth_sessions ${username ? "WHERE LOWER(username) = LOWER($1)" : ""} ORDER BY id DESC LIMIT 50`,
+      username ? [String(username).trim()] : []
+    );
+    res.json({ ok: true, auditLogs: logsRes.rows, authSessions: sessionsRes.rows });
+  } catch (err) {
+    console.error("[GET /api/admin/audit] Erro:", err);
+    res.status(500).json({ error: "Erro ao consultar auditoria." });
   }
 });
 
