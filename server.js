@@ -479,6 +479,39 @@ async function ensureExtraTables() {
   } catch (err) {
     console.error("[DB] Erro ao alterar pilot_accounts:", err.message);
   }
+
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS used_usernames (
+        username_norm TEXT PRIMARY KEY,
+        released_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS player_moderation_logs (
+        id SERIAL PRIMARY KEY,
+        username TEXT,
+        action TEXT,
+        reason TEXT,
+        suspended_until TIMESTAMPTZ,
+        actor TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS court_custody_lots (
+        id SERIAL PRIMARY KEY,
+        owner_account TEXT DEFAULT 'Leiloeiro-da-corte',
+        seized_from TEXT,
+        kind TEXT,
+        item_name TEXT,
+        payload_json JSONB,
+        reason TEXT,
+        auction_only BOOLEAN DEFAULT TRUE,
+        status TEXT DEFAULT 'custodia',
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    console.log("[DB] Tabelas de moderação e custódia verificadas/criadas com sucesso.");
+  } catch (err) {
+    console.error("[DB] Erro ao criar tabelas de moderação e custódia:", err.message);
+  }
 }
 
 // =========================================================================
