@@ -697,6 +697,8 @@ async function ensureExtraTables() {
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_hash TEXT;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_enc TEXT;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_created_at TIMESTAMPTZ;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS password_reset_token_hash TEXT;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS password_reset_expires TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS used_usernames (
         username_norm TEXT PRIMARY KEY,
@@ -1373,6 +1375,152 @@ app.post("/api/auth/serial-key/reveal", authMiddleware, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: "Erro ao revelar Serial Key." });
+  }
+});
+// =========================================================================
+// RECUPERAÇÃO DE CONTA (E-MAIL / SERIAL KEY)
+// =========================================================================
+async function sendPasswordResetEmail(toEmail, username, resetToken) {
+  if (!RESEND_API_KEY) throw new Error("RESEND_API_KEY não configurado.");
+  const gameUrl = process.env.PUBLIC_GAME_URL || "https://alexandremarciniak92-commits.github.io/A-oecalor";
+  const resetUrl = `${gameUrl.replace(/\/$/, "")}/?resetToken=${encodeURIComponent(resetToken)}`;
+
+  const resp = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${RESEND_API_KEY}`
+    },
+    body: JSON.stringify({
+      from: RESEND_FROM,
+      to: [toEmail],
+      subject: `Redefinição de Senha — Aço & Calor`,
+      html: `
+        <div style="font-family:'Segoe UI',Arial,sans-serif;background:#0b0f17;padding:28px 16px;color:#e6edf3;">
+          <div style="max-width:520px;margin:0 auto;background:#121826;border:1px solid #2e3744;border-top:4px solid #f59e0b;border-radius:12px;padding:24px;">
+            <h2 style="margin:0 0 12px;color:#fbbf24;">AÇO &amp; CALOR — Redefinição de Senha</h2>
+            <p style="margin:0 0 14px;color:#cbd5e1;">Olá, <strong>${username}</strong>. Recebemos um pedido para redefinir a senha da sua conta.</p>
+            <p style="margin:20px 0;text-align:center;">
+              <a href="${resetUrl}" style="display:inline-block;background:linear-gradient(180deg,#f3be5b,#c98624);color:#0c0e11;font-weight:800;text-decoration:none;padding:12px 24px;border-radius:8px;">
+                Redefinir Minha Senha
+              </a>
+            </p>
+            <p style="font-size:12px;color:#94a3b8;">Este link expira em <strong>1 hora</strong>. Se não foi você, ignore este e-mail.</p>
+          </div>
+        </div>
+      `
+    })
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Falha ao enviar e-mail de redefinição: ${errText}`);
+  }
+}
+
+// 1) Solicitar link de "Esqueci a senha" por e-mail
+app.post("/api/auth/forgot-password", async (req, res) => {
+  try {
+    const identifier = String(req.body?.identifier || "").trim().toLowerCase();
+    const captchaToken = String(req.body?.captchaToken || "").trim();
+    if (!identifier) return res.status(400).json({ error: "Informe seu codinome ou e-mail." });
+
+    const okCaptcha = await verifyTurnstileToken(captchaToken, req.ip);
+    if (!okCaptcha) return res.status(400).json({ error: "Verificação anti-robô inválida." });
+
+    const r = await pool.query(
+      "SELECT username, email FROM pilot_accounts WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1",
+      [identifier]
+    );
+    // Resposta genérica por segurança (evita descobrir quais e-mails existem)
+    if (!r.rows.length || !r.rows[0].email) {
+      return res.json({ ok: true, message: "Se a conta existir e tiver e-mail cadastrado, enviaremos um link de redefinição." });
+    }
+
+    const row = r.rows[0];
+    const rawToken = crypto.randomBytes(24).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+    await pool.query(
+      "UPDATE pilot_accounts SET password_reset_token_hash = $1, password_reset_expires = NOW() + INTERVAL '1 hour' WHERE username = $2",
+      [tokenHash, row.username]
+    );
+    await sendPasswordResetEmail(row.email, row.username, rawToken);
+    res.json({ ok: true, message: "Link de redefinição enviado! Verifique sua caixa de entrada (e spam)." });
+  } catch (err) {
+    console.error("[forgot-password]", err);
+    res.status(500).json({ error: "Erro ao solicitar redefinição de senha." });
+  }
+});
+
+// 2) Confirmar nova senha usando o link do e-mail
+app.post("/api/auth/reset-password", async (req, res) => {
+  try {
+    const token = String(req.body?.token || "").trim();
+    const newPassword = String(req.body?.newPassword || "").trim();
+    if (!token || newPassword.length < 4) {
+      return res.status(400).json({ error: "Token inválido ou senha com menos de 4 caracteres." });
+    }
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    const r = await pool.query(
+      `SELECT username FROM pilot_accounts
+       WHERE password_reset_token_hash = $1
+         AND password_reset_expires > NOW()
+       LIMIT 1`,
+      [tokenHash]
+    );
+    if (!r.rows.length) {
+      return res.status(400).json({ error: "Link expirado ou inválido. Solicite um novo." });
+    }
+    const passHash = await bcrypt.hash(newPassword, 10);
+    await pool.query(
+      `UPDATE pilot_accounts
+       SET password_hash = $1,
+           password_reset_token_hash = NULL,
+           password_reset_expires = NULL
+       WHERE username = $2`,
+      [passHash, r.rows[0].username]
+    );
+    res.json({ ok: true, message: "Senha redefinida com sucesso! Já pode entrar na conta." });
+  } catch (err) {
+    console.error("[reset-password]", err);
+    res.status(500).json({ error: "Erro ao redefinir senha." });
+  }
+});
+
+// 3) Recuperar conta usando Serial Key (sem precisar do e-mail)
+app.post("/api/auth/recover-with-serial", async (req, res) => {
+  try {
+    const username = String(req.body?.username || "").trim();
+    const serialKey = String(req.body?.serialKey || "").trim().toUpperCase();
+    const newPassword = String(req.body?.newPassword || "").trim();
+    const captchaToken = String(req.body?.captchaToken || "").trim();
+
+    if (!username || !serialKey || newPassword.length < 4) {
+      return res.status(400).json({ error: "Preencha codinome, Serial Key e nova senha (mín. 4 caracteres)." });
+    }
+    const okCaptcha = await verifyTurnstileToken(captchaToken, req.ip);
+    if (!okCaptcha) return res.status(400).json({ error: "Verificação anti-robô inválida." });
+
+    const r = await pool.query(
+      "SELECT username, recovery_serial_hash FROM pilot_accounts WHERE LOWER(username) = LOWER($1) LIMIT 1",
+      [username]
+    );
+    if (!r.rows.length || !r.rows[0].recovery_serial_hash) {
+      return res.status(400).json({ error: "Codinome ou Serial Key inválidos." });
+    }
+    const match = await bcrypt.compare(serialKey, r.rows[0].recovery_serial_hash);
+    if (!match) {
+      return res.status(400).json({ error: "Codinome ou Serial Key inválidos." });
+    }
+
+    const passHash = await bcrypt.hash(newPassword, 10);
+    await pool.query(
+      "UPDATE pilot_accounts SET password_hash = $1 WHERE username = $2",
+      [passHash, r.rows[0].username]
+    );
+    res.json({ ok: true, message: "Conta recuperada! Sua nova senha já está ativa." });
+  } catch (err) {
+    console.error("[recover-with-serial]", err);
+    res.status(500).json({ error: "Erro ao recuperar conta com Serial Key." });
   }
 });
 
