@@ -1,4 +1,5 @@
 require("dotenv").config();
+const crypto = require("crypto");
 const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcryptjs");
@@ -12,6 +13,9 @@ app.use(express.json({ limit: "2mb" }));
 const JWT_SECRET = process.env.JWT_SECRET || "troque-este-segredo-no-railway";
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "troque-este-admin-secret-no-railway";
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || "";
+const RESEND_API_KEY = process.env.RESEND_API_KEY || "";
+const RESEND_FROM = process.env.RESEND_FROM || "Aço & Calor <onboarding@resend.dev>";
+const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || "";
 
 function normalizeHttpsUrl(raw, fallback) {
   const candidate = String(raw || "").trim().replace(/^["']|["']$/g, "");
@@ -28,6 +32,10 @@ const APP_RETURN_URL = normalizeHttpsUrl(
   process.env.APP_RETURN_URL,
   "https://alexandremarciniak92-commits.github.io/A-oecalor/"
 );
+const PUBLIC_API_URL = normalizeHttpsUrl(
+  process.env.PUBLIC_API_URL,
+  "https://aco-carlor-api-production.up.railway.app"
+).replace(/\/$/, "");
 const WEBHOOK_URL = normalizeHttpsUrl(
   process.env.MP_WEBHOOK_URL,
   "https://aco-carlor-api-production.up.railway.app/api/payments/mercadopago/webhook"
@@ -58,6 +66,64 @@ function isReservedOrSimilarCourtName(username) {
   );
 }
 
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim().toLowerCase());
+}
+
+async function verifyTurnstileToken(token, remoteIp) {
+  if (!TURNSTILE_SECRET_KEY) return { ok: true, skipped: true };
+  if (!token) return { ok: false, error: "Complete o captcha anti-robô." };
+
+  const body = new URLSearchParams();
+  body.set("secret", TURNSTILE_SECRET_KEY);
+  body.set("response", String(token).trim());
+  if (remoteIp) body.set("remoteip", remoteIp);
+
+  const resp = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body
+  });
+  const data = await resp.json();
+  return { ok: Boolean(data && data.success), error: "Falha na validação do captcha." };
+}
+
+async function sendVerificationEmail(toEmail, username, token) {
+  if (!RESEND_API_KEY) {
+    throw new Error("RESEND_API_KEY não configurado no servidor.");
+  }
+  const verifyUrl = `${PUBLIC_API_URL}/api/auth/verify-email?token=${encodeURIComponent(token)}`;
+  const resp = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${RESEND_API_KEY}`
+    },
+    body: JSON.stringify({
+      from: RESEND_FROM,
+      to: [toEmail],
+      subject: "Confirme seu e-mail — Aço & Calor",
+      html: `
+        <div style="font-family:Arial,sans-serif;line-height:1.5;color:#e2e8f0;background:#0f172a;padding:24px;border-radius:10px;">
+          <h2 style="color:#fbbf24;margin-top:0;">Aço &amp; Calor — Confirmação de Conta</h2>
+          <p>Olá, <strong>${username}</strong>.</p>
+          <p>Clique no botão abaixo para confirmar seu e-mail e liberar o acesso do seu piloto (válido por 24 horas):</p>
+          <p style="margin:20px 0;">
+            <a href="${verifyUrl}" style="background:#f59e0b;color:#0f172a;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">
+              Confirmar E-mail
+            </a>
+          </p>
+          <p style="font-size:12px;color:#94a3b8;">Se você não solicitou este cadastro, ignore este e-mail.</p>
+        </div>
+      `
+    })
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Falha ao enviar e-mail via Resend: ${errText}`);
+  }
+}
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl:
@@ -86,6 +152,12 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+function getClientIp(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
+  return (req.socket && req.socket.remoteAddress) || "unknown";
+}
+
 app.get("/api/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
@@ -96,16 +168,31 @@ app.get("/api/health", async (req, res) => {
   }
 });
 
-// Cadastro de conta no servidor
+// Cadastro de conta com e-mail válido, captcha Turnstile e confirmação por link
 app.post("/api/auth/register", async (req, res) => {
-  const { username, email, password, initialState } = req.body || {};
+  const { username, email, password, captchaToken, initialState } = req.body || {};
   const cleanUser = String(username || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
   const cleanPass = String(password || "");
+
   if (cleanUser.length < 3 || cleanPass.length < 4) {
     return res.status(400).json({ error: "Codinome (mín. 3) e senha (mín. 4) são obrigatórios." });
   }
+  if (!isValidEmail(cleanEmail)) {
+    return res.status(400).json({ error: "Informe um e-mail válido para criar a conta." });
+  }
   if (isReservedOrSimilarCourtName(cleanUser)) {
     return res.status(403).json({ error: "Codinome reservado à Corte." });
+  }
+
+  try {
+    const captchaCheck = await verifyTurnstileToken(captchaToken, getClientIp(req));
+    if (!captchaCheck.ok) {
+      return res.status(400).json({ error: captchaCheck.error || "Captcha inválido." });
+    }
+  } catch (err) {
+    console.error("[Turnstile] Erro:", err);
+    return res.status(502).json({ error: "Falha ao verificar captcha." });
   }
 
   const client = await pool.connect();
@@ -119,6 +206,14 @@ app.post("/api/auth/register", async (req, res) => {
       await client.query("ROLLBACK");
       return res.status(409).json({ error: "Codinome já registrado." });
     }
+    const emailExists = await client.query(
+      "SELECT 1 FROM pilot_accounts WHERE LOWER(email) = LOWER($1)",
+      [cleanEmail]
+    );
+    if (emailExists.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Este e-mail já está vinculado a outra conta." });
+    }
     const usedRes = await client.query(
       "SELECT 1 FROM used_usernames WHERE username_norm = LOWER($1)",
       [cleanUser]
@@ -129,10 +224,16 @@ app.post("/api/auth/register", async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(cleanPass, 10);
+    const verifyToken = crypto.randomBytes(32).toString("hex");
+    const verifyExpires = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+
     await client.query(
-      "INSERT INTO pilot_accounts (username, email, password_hash, status, ban_reversed, email_verified) VALUES ($1, $2, $3, 'active', FALSE, FALSE)",
-      [cleanUser, email || null, passwordHash]
+      `INSERT INTO pilot_accounts
+         (username, email, password_hash, status, ban_reversed, email_verified, email_verify_token, email_verify_expires)
+       VALUES ($1, $2, $3, 'active', FALSE, FALSE, $4, $5)`,
+      [cleanUser, cleanEmail, passwordHash, verifyToken, verifyExpires]
     );
+
     const baseState =
       initialState && typeof initialState === "object"
         ? Object.assign({}, initialState, { username: cleanUser })
@@ -146,15 +247,18 @@ app.post("/api/auth/register", async (req, res) => {
             pulsariumBlue: 0,
             pulsarium: 120
           };
+
     await client.query(
       `INSERT INTO pilots (username, state_json, updated_at)
        VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (username) DO NOTHING`,
       [cleanUser, JSON.stringify(baseState)]
     );
+
+    await sendVerificationEmail(cleanEmail, cleanUser, verifyToken);
     await client.query("COMMIT");
 
-    await logAuthEvent(cleanUser, "register", req);
+    await logAuthEvent(cleanUser, "register_pending_email", req);
     await logAuditEvent({
       username: cleanUser,
       actionType: "register",
@@ -164,22 +268,69 @@ app.post("/api/auth/register", async (req, res) => {
         blue: baseState.pulsariumBlue,
         scrap: baseState.scrap
       },
+      details: { email: cleanEmail, emailVerified: false },
       req
     });
-    const token = jwt.sign({ username: cleanUser }, JWT_SECRET, { expiresIn: "30d" });
+
     res.status(201).json({
       ok: true,
-      token,
+      pendingVerification: true,
       username: cleanUser,
-      state: baseState,
-      updatedAt: new Date().toISOString()
+      message: "Conta criada! Enviamos um link de confirmação para o seu e-mail."
     });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     console.error("[POST /api/auth/register] Erro:", err);
-    res.status(500).json({ error: "Erro ao registrar conta." });
+    res.status(500).json({ error: err.message || "Erro ao registrar conta." });
   } finally {
     client.release();
+  }
+});
+
+// Confirmação de e-mail via link enviado por Resend
+app.get("/api/auth/verify-email", async (req, res) => {
+  const token = String(req.query.token || "").trim();
+  if (!token) {
+    return res.status(400).send("<h2>Link inválido.</h2>");
+  }
+  try {
+    const r = await pool.query(
+      `SELECT username, email_verify_expires
+       FROM pilot_accounts
+       WHERE email_verify_token = $1`,
+      [token]
+    );
+    if (!r.rows.length) {
+      return res.status(400).send("<h2>Link de confirmação inválido ou já utilizado.</h2>");
+    }
+    const row = r.rows[0];
+    if (row.email_verify_expires && new Date(row.email_verify_expires) < new Date()) {
+      return res.status(400).send("<h2>Este link de confirmação expirou. Solicite um novo cadastro ou reenvio.</h2>");
+    }
+
+    await pool.query(
+      `UPDATE pilot_accounts
+       SET email_verified = TRUE, email_verify_token = NULL, email_verify_expires = NULL
+       WHERE email_verify_token = $1`,
+      [token]
+    );
+
+    res.send(`
+      <!DOCTYPE html>
+      <html lang="pt-BR">
+      <head><meta charset="UTF-8" /><title>E-mail Confirmado — Aço &amp; Calor</title></head>
+      <body style="font-family:Arial,sans-serif;background:#0b0f17;color:#e6edf7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+        <div style="background:#121826;border:1px solid #2a3752;border-radius:12px;padding:32px;max-width:440px;text-align:center;">
+          <h1 style="color:#fbbf24;margin-top:0;">E-mail Confirmado!</h1>
+          <p>A conta do piloto <strong>${row.username}</strong> foi ativada com sucesso.</p>
+          <a href="${APP_RETURN_URL}" style="display:inline-block;margin-top:16px;background:#f59e0b;color:#0b0f17;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700;">Voltar ao Jogo</a>
+        </div>
+      </body>
+      </html>
+    `);
+  } catch (err) {
+    console.error("[GET /api/auth/verify-email] Erro:", err);
+    res.status(500).send("<h2>Erro ao confirmar e-mail.</h2>");
   }
 });
 
@@ -193,7 +344,7 @@ app.post("/api/auth/login", async (req, res) => {
   }
   try {
     const accRes = await pool.query(
-      "SELECT username, password_hash, status, suspended_until, last_reason FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
+      "SELECT username, password_hash, status, suspended_until, last_reason, email_verified FROM pilot_accounts WHERE LOWER(username) = LOWER($1)",
       [cleanUser]
     );
     if (!accRes.rows.length) {
@@ -204,6 +355,12 @@ app.post("/api/auth/login", async (req, res) => {
     if (!valid) {
       await logAuthEvent(account.username, "login_fail", req);
       return res.status(401).json({ error: "Senha incorreta." });
+    }
+    if (account.email_verified === false) {
+      await logAuthEvent(account.username, "login_unverified_email", req);
+      return res.status(403).json({
+        error: "Confirme seu e-mail pelo link enviado antes de entrar."
+      });
     }
     if (account.status === "banned") {
       await logAuthEvent(account.username, "login_blocked_ban", req);
@@ -508,6 +665,8 @@ async function ensureExtraTables() {
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS ban_reversed BOOLEAN DEFAULT FALSE;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS last_reason TEXT;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verify_token TEXT;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verify_expires TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS used_usernames (
         username_norm TEXT PRIMARY KEY,
@@ -856,12 +1015,6 @@ app.post("/api/clans/:id/war/declare", async (req, res) => {
 // =========================================================================
 // AUDITORIA, SESSÕES DE LOGIN E ANTI-ABUSO
 // =========================================================================
-function getClientIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
-  return (req.socket && req.socket.remoteAddress) || "unknown";
-}
-
 async function logAuthEvent(username, eventType, req) {
   try {
     await pool.query(
@@ -982,7 +1135,7 @@ app.get("/api/admin/audit", requireAdmin, async (req, res) => {
 app.get("/api/admin/players", requireAdmin, async (req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT username, email, created_at, status, suspended_until, ban_reversed, last_reason
+      `SELECT username, email, created_at, status, suspended_until, ban_reversed, last_reason, email_verified
        FROM pilot_accounts
        ORDER BY created_at DESC
        LIMIT 300`
