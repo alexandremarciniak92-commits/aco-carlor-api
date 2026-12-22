@@ -694,6 +694,9 @@ async function ensureExtraTables() {
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verify_token TEXT;
       ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS email_verify_expires TIMESTAMPTZ;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_hash TEXT;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_enc TEXT;
+      ALTER TABLE pilot_accounts ADD COLUMN IF NOT EXISTS recovery_serial_created_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS used_usernames (
         username_norm TEXT PRIMARY KEY,
@@ -1267,6 +1270,109 @@ app.delete("/api/admin/players/:username", requireAdmin, async (req, res) => {
     res.status(500).json({ error: "Erro na exclusão definitiva." });
   } finally {
     client.release();
+  }
+});
+// =========================================================================
+// SERIAL KEY DE RECUPERAÇÃO (CRIPTOGRAFADA EM AES-256-GCM + HASH BCRYPT)
+// =========================================================================
+function getSerialCipherKey() {
+  return crypto.createHash("sha256").update(String(JWT_SECRET)).digest();
+}
+
+function encryptSerialKey(plain) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getSerialCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+
+function decryptSerialKey(payload) {
+  const [ivHex, tagHex, encHex] = String(payload || "").split(":");
+  if (!ivHex || !tagHex || !encHex) return null;
+  const decipher = crypto.createDecipheriv(
+    "aes-256-gcm",
+    getSerialCipherKey(),
+    Buffer.from(ivHex, "hex")
+  );
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(encHex, "hex")),
+    decipher.final()
+  ]);
+  return decrypted.toString("utf8");
+}
+
+function makeFormattedSerialKey() {
+  const chunk = () => crypto.randomBytes(2).toString("hex").toUpperCase();
+  return `ACO-${chunk()}-${chunk()}-${chunk()}-${chunk()}`;
+}
+
+// Status (não devolve a chave, apenas se existe e quando foi criada)
+app.get("/api/auth/serial-key/status", authMiddleware, async (req, res) => {
+  try {
+    const r = await pool.query(
+      "SELECT recovery_serial_created_at, (recovery_serial_enc IS NOT NULL) AS has_key FROM pilot_accounts WHERE username = $1",
+      [req.auth.username]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: "Conta não encontrada." });
+    res.json({
+      ok: true,
+      hasKey: Boolean(r.rows[0].has_key),
+      createdAt: r.rows[0].recovery_serial_created_at || null
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao consultar status da Serial Key." });
+  }
+});
+
+// Gerar ou renovar Serial Key (invalida a anterior)
+app.post("/api/auth/serial-key/generate", authMiddleware, async (req, res) => {
+  try {
+    const plainKey = makeFormattedSerialKey();
+    const hash = await bcrypt.hash(plainKey, 10);
+    const enc = encryptSerialKey(plainKey);
+    const r = await pool.query(
+      `UPDATE pilot_accounts
+       SET recovery_serial_hash = $1,
+           recovery_serial_enc = $2,
+           recovery_serial_created_at = NOW()
+       WHERE username = $3
+       RETURNING recovery_serial_created_at`,
+      [hash, enc, req.auth.username]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: "Conta não encontrada." });
+    res.json({
+      ok: true,
+      serialKey: plainKey,
+      createdAt: r.rows[0].recovery_serial_created_at
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao gerar Serial Key." });
+  }
+});
+
+// Revelar Serial Key apenas para o usuário autenticado
+app.post("/api/auth/serial-key/reveal", authMiddleware, async (req, res) => {
+  try {
+    const r = await pool.query(
+      "SELECT recovery_serial_enc, recovery_serial_created_at FROM pilot_accounts WHERE username = $1",
+      [req.auth.username]
+    );
+    if (!r.rows.length || !r.rows[0].recovery_serial_enc) {
+      return res.status(404).json({ error: "Nenhuma Serial Key gerada ainda." });
+    }
+    const plainKey = decryptSerialKey(r.rows[0].recovery_serial_enc);
+    if (!plainKey) {
+      return res.status(500).json({ error: "Falha ao descriptografar Serial Key." });
+    }
+    res.json({
+      ok: true,
+      serialKey: plainKey,
+      createdAt: r.rows[0].recovery_serial_created_at
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Erro ao revelar Serial Key." });
   }
 });
 
