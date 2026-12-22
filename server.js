@@ -102,18 +102,45 @@ async function sendVerificationEmail(toEmail, username, token) {
     body: JSON.stringify({
       from: RESEND_FROM,
       to: [toEmail],
-      subject: "Confirme seu e-mail — Aço & Calor",
+      subject: `Convocação Confirmada — Bem-vindo a Aço & Calor, ${username}`,
+      text:
+        `AÇO & CALOR — ATIVAÇÃO DE PILOTO\n\n` +
+        `Bem-vindo, ${username}. Confirme seu e-mail para liberar seu hangar (válido por 24 horas):\n` +
+        `${verifyUrl}\n\n` +
+        `Lembrete: o codinome Leiloeiro-da-corte é reservado à custódia da Corte.`,
       html: `
-        <div style="font-family:Arial,sans-serif;line-height:1.5;color:#e2e8f0;background:#0f172a;padding:24px;border-radius:10px;">
-          <h2 style="color:#fbbf24;margin-top:0;">Aço &amp; Calor — Confirmação de Conta</h2>
-          <p>Olá, <strong>${username}</strong>.</p>
-          <p>Clique no botão abaixo para confirmar seu e-mail e liberar o acesso do seu piloto (válido por 24 horas):</p>
-          <p style="margin:20px 0;">
-            <a href="${verifyUrl}" style="background:#f59e0b;color:#0f172a;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">
-              Confirmar E-mail
-            </a>
-          </p>
-          <p style="font-size:12px;color:#94a3b8;">Se você não solicitou este cadastro, ignore este e-mail.</p>
+        <div style="font-family:'Segoe UI',Arial,sans-serif;background:#0b0f17;padding:28px 16px;color:#e6edf3;">
+          <div style="max-width:540px;margin:0 auto;background:#121826;border:1px solid #2e3744;border-top:4px solid #f59e0b;border-radius:12px;overflow:hidden;">
+            <div style="padding:22px 24px;background:linear-gradient(135deg,#182133,#0f1522);border-bottom:1px solid #2a3752;">
+              <div style="font-size:11px;letter-spacing:2.5px;text-transform:uppercase;color:#f59e0b;font-weight:700;">
+                Terminal de Comando • Setor Devastado
+              </div>
+              <h1 style="margin:6px 0 0;font-size:24px;letter-spacing:2px;color:#fbbf24;">
+                AÇO &amp; CALOR
+              </h1>
+            </div>
+            <div style="padding:24px;font-size:14px;line-height:1.6;">
+              <p style="margin:0 0 12px;color:#ffffff;">
+                Bem-vindo ao cockpit, <strong style="color:#ffd166;">${username}</strong>.
+              </p>
+              <p style="margin:0 0 14px;color:#cbd5e1;">
+                Seu dossiê de piloto foi reservado. Para ativar sua conta, sincronizar o hangar e entrar nas operações, confirme este e-mail nas próximas <strong>24 horas</strong>:
+              </p>
+              <div style="text-align:center;margin:24px 0;">
+                <a href="${verifyUrl}" style="display:inline-block;background:linear-gradient(180deg,#f3be5b,#c98624);color:#0c0e11;font-weight:800;text-decoration:none;padding:13px 26px;border-radius:8px;letter-spacing:0.4px;">
+                  ⚡ Ativar Conta de Piloto
+                </a>
+              </div>
+              <div style="background:#0d1320;border:1px solid #26334a;border-radius:8px;padding:12px 14px;font-size:12px;color:#93a1b3;">
+                <strong style="color:#e6edf3;">Regras rápidas da baia:</strong><br/>
+                • Se o botão não abrir, cole este link no navegador: <span style="color:#7dd3fc;word-break:break-all;">${verifyUrl}</span><br/>
+                • Não foi você? Ignore esta mensagem — nenhuma conta será ativada.
+              </div>
+            </div>
+            <div style="padding:12px 24px;background:#0d111a;border-top:1px solid #222c3d;font-size:11px;color:#64748b;text-align:center;">
+              Aço &amp; Calor • Mensagem automática de verificação
+            </div>
+          </div>
         </div>
       `
     })
