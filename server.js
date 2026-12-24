@@ -133,8 +133,8 @@ async function sendVerificationEmail(toEmail, username, token) {
               </div>
               <div style="background:#0d1320;border:1px solid #26334a;border-radius:8px;padding:12px 14px;font-size:12px;color:#93a1b3;">
                 <strong style="color:#e6edf3;">Regras rápidas da baia:</strong><br/>
-                • Se o botão não abrir, cole este link no navegador: <span style="color:#7dd3fc;word-break:break-all;">${verifyUrl}</span><br/>
-                • Não foi você? Ignore esta mensagem — nenhuma conta será ativada.
+- Se o botão não abrir, cole este link no navegador: <span style="color:#7dd3fc;word-break:break-all;">${verifyUrl}</span><br/>
+- Não foi você? Ignore esta mensagem — nenhuma conta será ativada.
               </div>
             </div>
             <div style="padding:12px 24px;background:#0d111a;border-top:1px solid #222c3d;font-size:11px;color:#64748b;text-align:center;">
@@ -801,12 +801,196 @@ async function ensureExtraTables() {
         active_war_json JSONB,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS arena_duels (
+        id BIGSERIAL PRIMARY KEY,
+        attacker_username VARCHAR(80) NOT NULL,
+        defender_username VARCHAR(80) NOT NULL,
+        outcome VARCHAR(20) NOT NULL DEFAULT 'loss',
+        dmg_dealt INT NOT NULL DEFAULT 0,
+        dmg_taken INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_arena_duels_defender_ts
+        ON arena_duels (LOWER(defender_username), created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_arena_duels_pair_ts
+        ON arena_duels (LOWER(attacker_username), LOWER(defender_username), created_at DESC);
+      CREATE TABLE IF NOT EXISTS player_mail (
+        id TEXT PRIMARY KEY,
+        sender_username VARCHAR(80) NOT NULL,
+        recipient_username VARCHAR(80) NOT NULL,
+        folder VARCHAR(20) NOT NULL DEFAULT 'inbox',
+        category VARCHAR(20) NOT NULL DEFAULT 'PILOTO',
+        subject VARCHAR(120) NOT NULL,
+        body TEXT NOT NULL,
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_player_mail_recipient
+        ON player_mail (LOWER(recipient_username), created_at DESC);
     `);
     console.log("[DB] Tabelas e colunas do Mech-god verificadas/criadas com sucesso.");
   } catch (err) {
     console.error("[DB] Erro ao criar tabelas extras:", err.message);
   }
 }
+
+// =========================================================================
+// ARENA — ELEGIBILIDADE (24H PAR / 1H PASSIVA) & REGISTRO DE DUELOS
+// =========================================================================
+app.get("/api/arena/eligibility/:username", authMiddleware, async (req, res) => {
+  try {
+    const target = String(req.params.username || "").trim();
+    const attacker = String(req.auth?.username || req.query.attacker || "").trim();
+    if (!target) {
+      return res.status(400).json({ eligible: false, reason: "Alvo inválido." });
+    }
+
+    if (attacker) {
+      const pairRes = await pool.query(
+        `SELECT created_at
+           FROM arena_duels
+          WHERE LOWER(attacker_username) = LOWER($1)
+            AND LOWER(defender_username) = LOWER($2)
+            AND created_at > NOW() - INTERVAL '24 hours'
+          ORDER BY created_at DESC
+          LIMIT 1`,
+        [attacker, target]
+      );
+      if (pairRes.rows.length > 0) {
+        const lastMs = new Date(pairRes.rows[0].created_at).getTime();
+        const remMin = Math.max(1, Math.ceil((24 * 3600 * 1000 - (Date.now() - lastMs)) / 60000));
+        return res.json({
+          eligible: false,
+          code: "PAIR_COOLDOWN_24H",
+          reason: `Limite de 24h atingido contra ${target}. Restam ~${remMin} min.`
+        });
+      }
+    }
+
+    const passiveRes = await pool.query(
+      `SELECT created_at
+         FROM arena_duels
+        WHERE (LOWER(defender_username) = LOWER($1) OR LOWER(attacker_username) = LOWER($1))
+          AND created_at > NOW() - INTERVAL '1 hour'
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [target]
+    );
+    if (passiveRes.rows.length > 0) {
+      return res.json({
+        eligible: false,
+        code: "PASSIVE_COOLDOWN_1H",
+        reason: "Esse jogador já sofreu ataque na última hora e não pode ser atacado por enquanto."
+      });
+    }
+
+    return res.json({ eligible: true });
+  } catch (err) {
+    console.error("[GET /api/arena/eligibility]", err);
+    return res.status(500).json({ eligible: false, reason: "Erro interno ao verificar elegibilidade." });
+  }
+});
+
+app.post("/api/arena/record-duel", authMiddleware, async (req, res) => {
+  try {
+    const attacker = String(req.auth?.username || req.body?.attacker || "").trim();
+    const defender = String(req.body?.defender || "").trim();
+    const outcome = String(req.body?.outcome || "loss").slice(0, 20);
+    const dmgDealt = Number(req.body?.dmgDealt || 0);
+    const dmgTaken = Number(req.body?.dmgTaken || 0);
+    if (!attacker || !defender) {
+      return res.status(400).json({ ok: false, error: "Atacante e defensor são obrigatórios." });
+    }
+
+    await pool.query(
+      `INSERT INTO arena_duels (attacker_username, defender_username, outcome, dmg_dealt, dmg_taken)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [attacker, defender, outcome, dmgDealt, dmgTaken]
+    );
+
+    const mailId = `def_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const subject = `Defesa na Arena vs ${attacker}`;
+    const body = `Você foi atacado por **${attacker}**.\nResultado para o atacante: ${outcome.toUpperCase()} | Dano causado: ${dmgDealt} | Dano sofrido: ${dmgTaken}.`;
+
+    await pool.query(
+      `INSERT INTO player_mail (id, sender_username, recipient_username, folder, category, subject, body, is_read)
+       VALUES ($1, 'ARENA', $2, 'combat', 'DEFESA', $3, $4, FALSE)`,
+      [mailId, defender, subject, body]
+    );
+
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("[POST /api/arena/record-duel]", err);
+    return res.status(500).json({ ok: false, error: "Falha ao registrar duelo." });
+  }
+});
+
+// =========================================================================
+// CAIXA DE MENSAGENS (PRIVADAS & AVISOS MECH-GOD)
+// =========================================================================
+app.post("/api/mail/send", authMiddleware, async (req, res) => {
+  try {
+    const from = String(req.auth?.username || req.body?.from || "").trim();
+    const to = String(req.body?.to || "").trim();
+    const subject = String(req.body?.subject || "Sem assunto").trim().slice(0, 120);
+    const body = String(req.body?.body || "").trim().slice(0, 1200);
+    const broadcastMechGod = Boolean(req.body?.broadcastMechGod);
+
+    if (!from || !to || !body) {
+      return res.status(400).json({ ok: false, error: "Campos obrigatórios ausentes." });
+    }
+
+    const baseId = `mail_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    await pool.query(
+      `INSERT INTO player_mail (id, sender_username, recipient_username, folder, category, subject, body, is_read)
+       VALUES ($1, $2, $3, 'sent', $4, $5, $6, TRUE)`,
+      [baseId + "_s", from, to, broadcastMechGod ? "MECH-GOD" : "PILOTO", subject, body]
+    );
+
+    if (broadcastMechGod) {
+      await pool.query(
+        `INSERT INTO player_mail (id, sender_username, recipient_username, folder, category, subject, body, is_read)
+         VALUES ($1, 'MECH-GOD', 'TODOS', 'mechgod', 'MECH-GOD', $2, $3, FALSE)`,
+        [baseId + "_all", subject, body]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO player_mail (id, sender_username, recipient_username, folder, category, subject, body, is_read)
+         VALUES ($1, $2, $3, 'inbox', 'PILOTO', $4, $5, FALSE)`,
+        [baseId + "_r", from, to, subject, body]
+      );
+    }
+
+    return res.json({ ok: true, id: baseId });
+  } catch (err) {
+    console.error("[POST /api/mail/send]", err);
+    return res.status(500).json({ ok: false, error: "Erro ao enviar mensagem." });
+  }
+});
+
+app.get("/api/mail/inbox", authMiddleware, async (req, res) => {
+  try {
+    const username = String(req.auth?.username || req.query?.username || "").trim();
+    if (!username) return res.status(400).json({ ok: false, error: "Usuário inválido." });
+
+    const { rows } = await pool.query(
+      `SELECT id, sender_username AS "from", recipient_username AS "to",
+              folder, category, subject, body, is_read AS read, created_at AS "createdAt"
+         FROM player_mail
+        WHERE LOWER(recipient_username) = LOWER($1)
+           OR recipient_username = 'TODOS'
+           OR (LOWER(sender_username) = LOWER($1) AND folder = 'sent')
+        ORDER BY created_at DESC
+        LIMIT 100`,
+      [username]
+    );
+
+    return res.json({ ok: true, messages: rows });
+  } catch (err) {
+    console.error("[GET /api/mail/inbox]", err);
+    return res.status(500).json({ ok: false, error: "Erro ao carregar mensagens." });
+  }
+});
 
 // =========================================================================
 // LIVRO PÚBLICO DE TRANSAÇÕES (AUDITORIA)
@@ -1274,6 +1458,7 @@ app.delete("/api/admin/players/:username", requireAdmin, async (req, res) => {
     client.release();
   }
 });
+
 // =========================================================================
 // SERIAL KEY DE RECUPERAÇÃO (CRIPTOGRAFADA EM AES-256-GCM + HASH BCRYPT)
 // =========================================================================
@@ -1310,7 +1495,6 @@ function makeFormattedSerialKey() {
   return `ACO-${chunk()}-${chunk()}-${chunk()}-${chunk()}`;
 }
 
-// Status (não devolve a chave, apenas se existe e quando foi criada)
 app.get("/api/auth/serial-key/status", authMiddleware, async (req, res) => {
   try {
     const r = await pool.query(
@@ -1328,7 +1512,6 @@ app.get("/api/auth/serial-key/status", authMiddleware, async (req, res) => {
   }
 });
 
-// Gerar ou renovar Serial Key (invalida a anterior)
 app.post("/api/auth/serial-key/generate", authMiddleware, async (req, res) => {
   try {
     const plainKey = makeFormattedSerialKey();
@@ -1354,7 +1537,6 @@ app.post("/api/auth/serial-key/generate", authMiddleware, async (req, res) => {
   }
 });
 
-// Revelar Serial Key apenas para o usuário autenticado
 app.post("/api/auth/serial-key/reveal", authMiddleware, async (req, res) => {
   try {
     const r = await pool.query(
@@ -1377,6 +1559,7 @@ app.post("/api/auth/serial-key/reveal", authMiddleware, async (req, res) => {
     res.status(500).json({ error: "Erro ao revelar Serial Key." });
   }
 });
+
 // =========================================================================
 // RECUPERAÇÃO DE CONTA (E-MAIL / SERIAL KEY)
 // =========================================================================
@@ -1417,21 +1600,19 @@ async function sendPasswordResetEmail(toEmail, username, resetToken) {
   }
 }
 
-// 1) Solicitar link de "Esqueci a senha" por e-mail
 app.post("/api/auth/forgot-password", async (req, res) => {
   try {
     const identifier = String(req.body?.identifier || "").trim().toLowerCase();
     const captchaToken = String(req.body?.captchaToken || "").trim();
     if (!identifier) return res.status(400).json({ error: "Informe seu codinome ou e-mail." });
 
-    const okCaptcha = await verifyTurnstileToken(captchaToken, req.ip);
-    if (!okCaptcha) return res.status(400).json({ error: "Verificação anti-robô inválida." });
+    const captchaCheck = await verifyTurnstileToken(captchaToken, getClientIp(req));
+    if (!captchaCheck.ok) return res.status(400).json({ error: "Verificação anti-robô inválida." });
 
     const r = await pool.query(
       "SELECT username, email FROM pilot_accounts WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1",
       [identifier]
     );
-    // Resposta genérica por segurança (evita descobrir quais e-mails existem)
     if (!r.rows.length || !r.rows[0].email) {
       return res.json({ ok: true, message: "Se a conta existir e tiver e-mail cadastrado, enviaremos um link de redefinição." });
     }
@@ -1451,7 +1632,6 @@ app.post("/api/auth/forgot-password", async (req, res) => {
   }
 });
 
-// 2) Confirmar nova senha usando o link do e-mail
 app.post("/api/auth/reset-password", async (req, res) => {
   try {
     const token = String(req.body?.token || "").trim();
@@ -1486,7 +1666,6 @@ app.post("/api/auth/reset-password", async (req, res) => {
   }
 });
 
-// 3) Recuperar conta usando Serial Key (sem precisar do e-mail)
 app.post("/api/auth/recover-with-serial", async (req, res) => {
   try {
     const username = String(req.body?.username || "").trim();
@@ -1497,8 +1676,8 @@ app.post("/api/auth/recover-with-serial", async (req, res) => {
     if (!username || !serialKey || newPassword.length < 4) {
       return res.status(400).json({ error: "Preencha codinome, Serial Key e nova senha (mín. 4 caracteres)." });
     }
-    const okCaptcha = await verifyTurnstileToken(captchaToken, req.ip);
-    if (!okCaptcha) return res.status(400).json({ error: "Verificação anti-robô inválida." });
+    const captchaCheck = await verifyTurnstileToken(captchaToken, getClientIp(req));
+    if (!captchaCheck.ok) return res.status(400).json({ error: "Verificação anti-robô inválida." });
 
     const r = await pool.query(
       "SELECT username, recovery_serial_hash FROM pilot_accounts WHERE LOWER(username) = LOWER($1) LIMIT 1",
